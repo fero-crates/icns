@@ -1,0 +1,181 @@
+//! Pure-Fero Apple `.icns` icon container reader and writer for macOS.
+//!
+//! Produces standard PNG-encoded `.icns` containers (`icp4`, `icp5`, `icp6`, `ic07`, `ic08`,
+//! `ic09`, `ic10`) supported natively by macOS 10.7+.
+//!
+//! # Quick Start
+//!
+//! ```fero
+//! use icns::IcnsImage;
+//! use image::{ColorType, Image, ImageFormat};
+//!
+//! let img = Image::from_rgba_fill(64, 64, ColorType::Rgba8, [40, 120, 220, 255]);
+//! let png = img.encode(ImageFormat::Png).unwrap();
+//!
+//! let bytes = IcnsImage::from_png(&png).unwrap().encode().unwrap();
+//! let parsed = IcnsImage::parse(&bytes).unwrap();
+//! assert_eq!(parsed.chunks().len(), 7);
+//! assert_eq!(&parsed.chunks()[0].fourcc, b"icp4");
+//! ```
+
+#![deny(missing_docs)]
+
+use errors::Error;
+use image::{FilterType, Image, ImageFormat};
+
+/// Error returned while reading or writing an Apple `.icns` container.
+#[derive(Debug, Error)]
+pub enum IcnsError {
+    /// Source PNG failed to decode.
+    #[error("invalid PNG source: {0}")]
+    InvalidPng(String),
+    /// Malformed `.icns` container or encoding failure.
+    #[error("ICNS format error: {0}")]
+    Format(String),
+}
+
+/// Result alias for `.icns` operations.
+pub type Result<T> = std::result::Result<T, IcnsError>;
+
+/// A single tagged chunk inside an Apple `.icns` container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcnsChunk {
+    /// 4-byte icon type code (e.g. `b"ic08"` for 256×256 PNG).
+    pub fourcc: [u8; 4],
+    /// Chunk payload bytes.
+    pub data: Vec<u8>,
+}
+
+/// Multi-resolution Apple `.icns` icon container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcnsImage {
+    chunks: Vec<IcnsChunk>,
+}
+
+impl IcnsImage {
+    /// Constructs an [`IcnsImage`] from explicit tagged chunks.
+    pub fn from_chunks(chunks: Vec<IcnsChunk>) -> Result<IcnsImage> {
+        if chunks.is_empty() {
+            return Err(IcnsError::Format(
+                "ICNS must contain at least one chunk".to_string(),
+            ));
+        }
+        Ok(IcnsImage { chunks })
+    }
+
+    /// Decodes a source PNG image and generates standard macOS PNG icon chunks
+    /// (`16`, `32`, `64`, `128`, `256`, `512`, and `1024` px).
+    pub fn from_png(png_bytes: &[u8]) -> Result<IcnsImage> {
+        let src = Image::from_memory(png_bytes)
+            .map_err(|e| IcnsError::InvalidPng(format!("failed to decode PNG: {e}")))?;
+
+        let specs: [([u8; 4], u32); 7] = [
+            ([b'i', b'c', b'p', b'4'], 16),
+            ([b'i', b'c', b'p', b'5'], 32),
+            ([b'i', b'c', b'p', b'6'], 64),
+            ([b'i', b'c', b'0', b'7'], 128),
+            ([b'i', b'c', b'0', b'8'], 256),
+            ([b'i', b'c', b'0', b'9'], 512),
+            ([b'i', b'c', b'1', b'0'], 1024),
+        ];
+
+        let mut chunks: Vec<IcnsChunk> = Vec::with_capacity(specs.len());
+        for &(fourcc, sz) in &specs {
+            let img = if src.width() == sz && src.height() == sz {
+                src.clone()
+            } else {
+                src.resize(sz, sz, FilterType::CatmullRom)
+            };
+            let encoded = img
+                .encode(ImageFormat::Png)
+                .map_err(|e| IcnsError::Format(format!("failed to encode PNG chunk: {e}")))?;
+            chunks.push(IcnsChunk {
+                fourcc,
+                data: encoded,
+            });
+        }
+        Ok(IcnsImage { chunks })
+    }
+
+    /// Parses all tagged chunks from an Apple `.icns` byte slice.
+    pub fn parse(bytes: &[u8]) -> Result<IcnsImage> {
+        if bytes.len() < 8 || &bytes[0..4] != b"icns" {
+            return Err(IcnsError::Format(
+                "invalid ICNS header (missing `icns` magic)".to_string(),
+            ));
+        }
+        let total_len = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        if total_len > bytes.len() || total_len < 8 {
+            return Err(IcnsError::Format(
+                "ICNS declared length out of bounds".to_string(),
+            ));
+        }
+        let mut chunks = Vec::new();
+        let mut pos = 8usize;
+        while pos < total_len {
+            if pos + 8 > total_len {
+                return Err(IcnsError::Format("truncated ICNS chunk header".to_string()));
+            }
+            let fourcc = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
+            let chunk_len = u32::from_be_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]) as usize;
+            if chunk_len < 8 || pos + chunk_len > total_len {
+                return Err(IcnsError::Format("invalid ICNS chunk length".to_string()));
+            }
+            chunks.push(IcnsChunk {
+                fourcc,
+                data: bytes[pos + 8..pos + chunk_len].to_vec(),
+            });
+            pos += chunk_len;
+        }
+        Ok(IcnsImage { chunks })
+    }
+
+    /// Serializes this icon into Apple `.icns` bytes.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.chunks.is_empty() {
+            return Err(IcnsError::Format(
+                "ICNS must contain at least one chunk".to_string(),
+            ));
+        }
+        let body_len: usize = self.chunks.iter().map(|c| 8 + c.data.len()).sum();
+        let total_len = (8 + body_len) as u32;
+        let mut out = Vec::with_capacity(total_len as usize);
+        out.extend_from_slice(b"icns");
+        out.extend_from_slice(&total_len.to_be_bytes());
+        for chunk in &self.chunks {
+            out.extend_from_slice(&chunk.fourcc);
+            out.extend_from_slice(&((8 + chunk.data.len()) as u32).to_be_bytes());
+            out.extend_from_slice(&chunk.data);
+        }
+        Ok(out)
+    }
+
+    /// Returns all chunks in container order.
+    pub fn chunks(&self) -> &[IcnsChunk] {
+        &self.chunks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use image::ColorType;
+
+    use super::*;
+
+    #[test]
+    fn roundtrip_multi_size_icns() {
+        let img = Image::from_rgba_fill(64, 64, ColorType::Rgba8, [10, 200, 150, 255]);
+        let png = img.encode(ImageFormat::Png).unwrap();
+        let bytes = IcnsImage::from_png(&png).unwrap().encode().unwrap();
+        let parsed = IcnsImage::parse(&bytes).unwrap();
+        assert_eq!(parsed.chunks().len(), 7);
+        assert_eq!(&parsed.chunks()[0].fourcc, b"icp4");
+        assert_eq!(&parsed.chunks()[6].fourcc, b"ic10");
+        assert_eq!(&parsed.chunks()[3].data[0..4], &[137, 80, 78, 71]);
+    }
+}

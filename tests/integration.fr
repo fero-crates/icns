@@ -1,0 +1,12 @@
+use icns::IcnsImage;
+use image::{ColorType, Image, ImageFormat};
+
+#[test]
+fn integration_icns_from_png_roundtrip() {
+    let img = Image::from_rgba_fill(64, 64, ColorType::Rgba8, [80, 180, 240, 255]);
+    let png = img.encode(ImageFormat::Png).unwrap();
+    let encoded = IcnsImage::from_png(&png).unwrap().encode().unwrap();
+    let parsed = IcnsImage::parse(&encoded).unwrap();
+    assert_eq!(parsed.chunks().len(), 7);
+    assert_eq!(&parsed.chunks()[4].fourcc, b"ic08");
+}

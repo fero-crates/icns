@@ -1,0 +1,13 @@
+[package]
+name = "icns"
+version = "0.1.0"
+description = "Pure-Fero Apple .icns icon container reader and writer for macOS"
+license = "MIT"
+repository = "https://github.com/fero-crates/icns"
+authors = ["Fero Contributors"]
+categories = ["graphics", "encoding", "os"]
+keywords = ["icns", "icon", "macos", "apple", "png"]
+
+[dependencies]
+errors = "0.1"
+image = { version = "0.3.2", default-features = false, features = ["png"] }
